@@ -1,0 +1,11 @@
+--- part A: producer pushes 3 per tick, consumer pops 1 per tick, capacity 4
+tick 1: push 1 ok   push 2 ok   push 3 ok   | popped 1, left 2, dropped so far 0
+tick 2: push 4 ok   push 5 ok   push 6 DROPPED   | popped 2, left 3, dropped so far 1
+tick 3: push 7 ok   push 8 DROPPED   push 9 DROPPED   | popped 3, left 3, dropped so far 3
+tick 4: push 10 ok   push 11 DROPPED   push 12 DROPPED   | popped 4, left 3, dropped so far 5
+
+--- part B: how long can the real queue (8192 items) absorb a stall?
+one LiDAR packet covers 1327.1 us  ->  753.5 packets/second
+payload rate: 753.5 packets/s x 1242 bytes = 935872 bytes/s
+queue of 8192 items holds 10.87 seconds of LiDAR before it starts dropping
+sizeof(RxItem) = 2072 bytes, so the queue costs 16973824 bytes (16.2 MiB) of RAM

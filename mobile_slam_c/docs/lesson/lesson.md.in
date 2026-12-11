@@ -1,0 +1,508 @@
+# Embedded C through the LiDAR scanner: lesson and homework
+
+<p class="cover-sub">How the <code>mobile_scan</code> program is built, what makes embedded C different from desktop C, eight worked examples that run the project's own code, and ten homework problems with an answer key.</p>
+
+@@FIG:arch@@
+
+**Read the picture first.** Everything on it is a real function or file in `mobile_slam_c/src`. By the end of this lesson you should be able to point at any box and say what it does, why it is built that way, and what could go wrong with it.
+
+| Part | What it covers | Time |
+|---|---|---|
+| **0** | What "embedded" changes about writing C | 10 min |
+| **1** | The architecture, layer by layer, and the life of one LiDAR packet | 20 min |
+| **2** | Eight embedded-C ideas, each with a program you run | 2 to 3 hours |
+| **3** | Homework: ten problems (paper, code, and "read the real code") | an evening or two |
+| **4** | Answer key (try the homework first) | |
+
+**What you need.** `gcc` and `make` on the Pi or any PC (see `README.md`). Every program in this document is a real file in `docs/lesson/examples/`, was compiled with `-std=c11 -Wall -Wextra -Werror`, and was run to produce the output shown. Where an example uses the project's own code (`buttons.c`, `timesync.c`, `packets.c`, `platform.c`) it links the real file, not a copy. The outputs were produced by a 64-bit Windows build; on the Pi they match, except where the text says a number will differ.
+
+> **Not yet verified on a real Pi.** The GPIO code (`gpio.c`) and the systemd services have never been run on actual Pi hardware; everything else in this lesson was run on a PC. Part 2.5 says exactly what that means.
+
+## Part 0: What "embedded C" means
+
+### Why this program is written in C at all
+
+The first version of the mapper was Python. It was rewritten in C so that it runs **on the Pi, beside the sensor programs, with nothing to install**: no interpreter, no numpy, no Open3D. C gives you three things that matter in a scanner you carry into a field:
+
+- **You decide where memory comes from.** There is no garbage collector that can pause the program while LiDAR packets pile up.
+- **Small and predictable.** The whole program is one executable that builds with only `gcc` and `make`.
+- **Direct access to the machine.** Bytes on the wire, bits in a register, pins on a header: C talks to all of them without a translation layer.
+
+The price is that C trusts you completely. It will happily read past the end of an array or add a number to a pointer to garbage. Most of "embedded style" is habits that keep that trust from hurting you.
+
+### Six habits, and where this project shows them
+
+| The desktop habit | The embedded habit | In this project |
+|---|---|---|
+| Memory is plentiful: allocate whenever | **Budget it.** Allocate once at start, bound every buffer | the queue is allocated once, `{{loc:rxqueue.c:xmalloc\(capacity}}`; it has a fixed 8192 slots |
+| Data arrives as nice objects | **You get bytes.** Sizes, byte order and signs are your problem | `{{loc:packets.c:^int decode_lidar_packet}}` builds numbers from raw bytes |
+| `int` is "a number" | **Say how many bits**: `uint8_t`, `uint16_t`, `int32_t` | every packet field has an exact width |
+| Time is `now()` | **Time is a sensor too**: several clocks, wraps, drift | `{{loc:timesync.c:^double clocksync_to_local}}` maps two device clocks onto one |
+| One thing at a time | **Many things at once**: buttons, UDP, SLAM, disk | four threads, one queue, a few atomics |
+| Errors pop up a dialog | **Nobody is watching.** Detect, degrade, keep running | disk-full check, `dropped` counter, `LOST` state, LED patterns |
+
+And one habit that ties them together: **keep the hardware at arm's length.** Only a few files know which operating system or which pins are in use (`platform.c`, `gpio.c`, and the power-off code in `device.c`). Everything else is plain C that you can test on a PC. That is why the debounce logic in Part 2.4 can be run, line by line, on your desktop.
+
+> **Embedded note: this Pi runs Linux.** On a microcontroller (an STM32, an Arduino) there is no operating system: your `main` owns the chip, you poke hardware registers directly, and you often have kilobytes of RAM. The Pi is "embedded Linux": Linux does the scheduling and the file system, and you reach hardware through files such as `/dev/gpiochip0`. The ideas in this lesson (fixed-width types, bounded buffers, state machines, hardware abstraction, careful concurrency) carry over to both worlds. Where they differ the text says so.
+
+## Part 1: The architecture
+
+### The layers
+
+Dependencies only point **downward** in this table: a file may use the ones below it, never above. That is what lets you test the upper layers without the lower ones.
+
+| Layer | Files | What it does | Key functions |
+|---|---|---|---|
+| **Front panel** | `device.c` `panel.c` `buttons.c` `gpio.c` | the 3-button, 3-LED stand-alone mode | `{{loc:device.c:^int device_run}}` `{{loc:panel.c:^static void panel_main}}` `{{loc:buttons.c:^void buttons_update}}` `{{loc:gpio.c:^PanelIo gpio_io_open}}` |
+| **Pipeline** | `pipeline.c` | glue: bytes in, poses and a map out (same code live and in replay) | `{{loc:pipeline.c:^void pipeline_feed}}` `{{loc:pipeline.c:^static void drain}}` |
+| **Mapping maths** | `mapper.c` `icp.c` `kdtree.c` `imu.c` `slam_math.c` | scan matching and the map (not the focus here) | `mapper_process` `icp_*` |
+| **Decode and time** | `packets.c` `timesync.c` | raw bytes to numbers, device clock to local clock | `{{loc:packets.c:^int decode_lidar_packet}}` `{{loc:timesync.c:^double clocksync_to_local}}` |
+| **Ingest** | `live.c` `rxqueue.c` | receive UDP in the background, hand datagrams over safely | `{{loc:live.c:^static void listener_main}}` `{{loc:rxqueue.c:^int rxq_push}}` `{{loc:rxqueue.c:^int rxq_pop}}` |
+| **Output** | `recording.c` `output.c` `laz.c` | raw recording, LAS/PLY/LAZ map files | `recorder_write` `save_laz` |
+| **Platform** | `platform.h` `platform.c` | clock, threads, mutex, UDP, mkdir: one small API over Linux and Windows | `{{loc:platform.c:^double plat_now_s}}` `{{loc:platform.c:^int plat_thread_start}}` |
+
+### The life of one LiDAR packet
+
+Follow a single 1242-byte datagram from the wire to the map. Every step is a real function.
+
+1. **`lidar_frame_parser`** (a different program) sends the datagram to `127.0.0.1:9000`. "Loopback" means it never leaves the Pi.
+2. **`listener_main`** (`{{loc:live.c:^static void listener_main}}`) sits in `plat_udp_recv`. When bytes arrive it immediately stamps the local time with `plat_now_s()` and calls `rxq_push`. Then it loops. It does nothing else, on purpose (Part 2.6).
+3. **`rxq_push`** (`{{loc:rxqueue.c:^int rxq_push}}`) copies the datagram into the next free slot of a ring buffer, or **drops it** if the ring is full.
+4. The **main thread** loop in `device_run` (`{{loc:device.c:while \(!g_stop\)}}`) calls `rxq_pop`. If a recording is running it writes the raw datagram to `raw.rec`, then calls `pipeline_feed`.
+5. **`pipeline_feed`** hands it to `on_lidar` (`{{loc:pipeline.c:^static void on_lidar}}`), which: decodes the bytes (`decode_lidar_packet`), converts the packet's hardware timestamp to local time (`clocksync_to_local`), rotates the points from the spinning sensor frame to the fixed base frame (`lidar_to_base`), and adds them to the half-second scan being assembled.
+6. When a scan is complete it waits in a small ring buffer (`pending_push`) until the IMU data covering the same half second has arrived. `drain` (`{{loc:pipeline.c:^static void drain}}`) then calls `mapper_process`, which matches the scan against the map and updates the pose.
+7. Every 60 seconds and at stop, `save_session` calls `save_laz` (`{{loc:laz.c:plat_rename_replace}}`), which writes a temporary file and then renames it over `map.laz`, so a power cut never leaves a half-written map.
+
+Meanwhile, in a separate thread, `panel_main` polls the buttons every 10 ms. The two threads never share a lock: they pass numbers through atomic variables (Part 2.6).
+
+### Where the memory lives
+
+C programs use three kinds of storage. Knowing which is which is half of embedded C.
+
+| Storage | Lifetime | Size limit | In this project |
+|---|---|---|---|
+| **Static** (globals, `static` locals) | the whole run | fixed at build time | `{{loc:device.c:static RxItem item}}`: one datagram buffer, reused every loop; `VERT_ANGLES_DEG` in `packets.c` |
+| **Stack** (ordinary locals) | until the function returns | small: a few MB for the main thread, **often much less for other threads** | `Dev d` in `device_run`; small arrays like `int pressed[3]` |
+| **Heap** (`malloc`/`calloc`) | until you `free` it | the free RAM | the `Pipeline` (`{{loc:pipeline.c:xcalloc\(1, sizeof \*p\)}}`), the queue's 8192 slots (`{{loc:rxqueue.c:xmalloc\(capacity}}`), the map's points |
+
+A decoded LiDAR packet is **15,368 bytes** (example L8 prints it), so the code keeps one in the `Pipeline` struct and reuses it for every packet instead of making a fresh one on the stack. The line `static RxItem item;` in `device_run` has a comment saying exactly that: "large: keep it off the stack".
+
+Allocation goes through `xmalloc` and `xcalloc` (`{{loc:slam_math.c:^void \*xmalloc}}`), which check the result and stop the program with a message if memory runs out. In a long unattended run, stopping loudly beats carrying on with a NULL pointer.
+
+@@PAGEBREAK@@
+
+## Part 2: Eight embedded-C ideas
+
+Each section: where it shows up in the project, the idea from first principles, a program to run, and what to notice. Compile commands are in each file's header comment; run them from `docs/lesson/examples/`.
+
+### 2.1 Bytes, byte order, fixed-width types
+
+**In the project:** `{{loc:packets.c:^int decode_lidar_packet}}`, `{{loc:packets.c:static inline uint16_t rd_u16}}`, `{{loc:packets.c:static inline uint32_t rd_u32}}`.
+
+A UDP datagram is just a list of bytes. The LiDAR's packet layout is a contract between the sensor and your program:
+
+@@FIG:packet@@
+
+**Byte order.** A 16-bit number needs two bytes. *Little-endian* means the **low** byte comes first. The bytes `34 12` are the number `0x1234`, not `0x3412`. Both the VLP-16 and the Pi's CPU are little-endian, but the code does not rely on that: `rd_u16` builds the number byte by byte, so it works on any CPU. `packets.h` states the rule: *"We decode them byte by byte (never by casting the buffer to a struct)"*, because a struct cast would depend on byte order, padding, and alignment.
+
+**Fixed-width types.** In C, `int` can be 16, 32 or 64 bits depending on the machine. `<stdint.h>` gives names with a promise: `uint8_t` is exactly 8 bits unsigned, `int32_t` exactly 32 bits signed. In embedded code, any value that comes from or goes to a wire, a file, or a register gets one of these.
+
+**A number with no C type.** The motor angle is **24 bits, signed**. C has no 24-bit type, so the code builds it in a 32-bit integer and then *sign-extends*: if bit 23 is set the number is negative, so subtract 2^24. The lines are `{{loc:packets.c:raw & 0x800000}}` and the next one. The angle is also **fixed point (Q14)**: the stored integer is the angle times 2^14, so you divide by 16384. Its resolution is 1/16384 rad ({{v:q14_res_deg}} degrees) and its range is plus or minus {{v:q14_range}} rad. Fixed point is how sensors send fractions without a floating-point unit.
+
+> **C lesson: why `rd_u32` casts before it shifts.** In `p[3] << 24`, C first promotes the `uint8_t` to a *signed* `int`. If `p[3]` is 0x80 or more, shifting it into the top bit overflows a signed int, which is undefined behaviour. So `rd_u32` writes `(uint32_t)p[3] << 24`: cast to unsigned first, then shift. `rd_u16` can skip the cast because `p[1] << 8` never reaches bit 31.
+
+{{src:L1_bytes}}
+
+Output:
+
+{{out:L1_bytes}}
+
+**Notice:** the "WRONG" line is what happens if you forget to sign-extend: -1.0 rad becomes **1023 rad**, and every point from that block is rotated to nonsense. This is a real bug class; the project has a test for it (`{{loc:../tests/test_main.c:static void test_motor_angle_sign_extension}}`). The big-endian line shows how a wrong byte order turns 46.60 degrees into 133.30.
+
+### 2.2 Bit masks
+
+**In the project:** `BTN_EVENT_1/2/3` in `buttons.h`, `led_pattern`, `gpio_read`.
+
+Three buttons are three yes/no facts, and three yes/no facts fit in three bits of one integer. A *mask* is an integer used that way. Five operators do all the work:
+
+- **`a | b`** (OR): set bits. `events |= (1u << 2)` sets bit 2.
+- **`a & b`** (AND): test or keep bits. `events & BTN_EVENT_3` is non-zero if bit 2 is set.
+- **`~a`** (NOT): flip every bit. `led &= ~0x2u` clears bit 1 and leaves the rest.
+- **`a << n`, `a >> n`**: slide the bits left or right. `1u << i` is "a 1 in position i".
+- **`a ^ b`** (XOR): flip the bits where `b` is 1.
+
+The `u` on `1u` matters: it makes the constant *unsigned*, so shifts never touch a sign bit.
+
+{{src:L2_bits}}
+
+Output:
+
+{{out:L2_bits}}
+
+**Notice** the two "taken" lines: *take* means copy the events out and clear them in one step. That pattern is how a producer (the panel thread) hands events to a consumer (the main thread) without double-counting a click. In the real code the main thread's take is `panel_take_events`, which uses `atomic_exchange`, a single indivisible operation (Part 2.6).
+
+### 2.3 Bounded buffers and the ring buffer
+
+**In the project:** `{{loc:rxqueue.c:^int rxq_push}}`, `{{loc:rxqueue.c:^int rxq_pop}}`, and the smaller `pending_push` / `pending_pop` in `pipeline.c`.
+
+Data arrives at the sensor's pace; your code handles it at its own pace. Something has to absorb the difference. The rule in embedded code is: **make the buffer a fixed size, and decide in advance what happens when it is full.** An unbounded queue is only a slower way to run out of memory.
+
+A **ring buffer** is the standard structure. It is an array plus two numbers, `head` (where the oldest item is) and `count` (how many there are). To push, write at slot `(head + count) % cap`. To pop, read slot `head`, then move `head` forward. The `%` (remainder) makes the position wrap from the last slot back to 0, so nothing is ever copied or shifted:
+
+@@FIG:ring@@
+
+The real thing, from the project:
+
+{{func:rxqueue.c:rxq_push}}
+
+Three details to notice. (1) When full, it **drops the new datagram and counts it** (`dropped++`) instead of blocking: the thread that called it is reading a network socket and must never wait. (2) The `memcpy` is done while holding the lock, so a reader never sees a half-written item. (3) `plat_cond_signal` wakes the consumer if it was sleeping.
+
+{{src:L3_ring}}
+
+Output:
+
+{{out:L3_ring}}
+
+**Notice** part A: when the producer is faster, the queue sits full and drops the *newest* items (6, 8, 9, 11, 12), and the consumer keeps seeing the oldest, 1, 2, 3, 4. Part B turns it into a budget: the LiDAR produces **{{v:pps}} packets per second**, so the 8192-slot queue absorbs a **{{v:q_s}} second** stall before data is lost. It costs **{{v:q_mib}} MiB** of RAM because every slot is sized for the worst case (2048 bytes) although a LiDAR packet needs only 1242. Homework 5 and 6 come back to that.
+
+> **Embedded note: the kernel has a buffer too.** Before `listener_main` ever sees a datagram, Linux holds it in the socket's receive buffer. The project asks for 4 MiB (`{{loc:live.c:4 << 20}}`) with `setsockopt` at `{{loc:platform.c:SO_RCVBUF, &rcvbuf}}`, but never reads back what the kernel actually granted. Linux silently caps that request at a system limit. Homework 11 is to find out what your Pi really gives you.
+
+### 2.4 State machines and debouncing
+
+**In the project:** `{{loc:buttons.c:^void buttons_update}}` and `{{loc:buttons.c:^unsigned led_pattern}}`. Tested by `{{loc:../tests/test_main.c:static void test_buttons_click_chord_shutdown}}`.
+
+A mechanical switch does not close cleanly. For a few milliseconds the contacts chatter, so a single press reads as 1, 0, 1, 1, 0, 1... If your code treated every flip as a press you would get several events per press. **Debouncing** means: a reading only counts once it has stayed the same for a minimum time (here 30 ms). The core of it is these lines:
+
+{{lines:buttons.c:int r = pressed\[i\]:13}}
+
+`raw` is what the pin says right now; `raw_since` is when it last changed; `down` is the believed state. `down` only follows `raw` once `now - raw_since >= debounce_s`.
+
+On top of that sits a small **state machine**: it remembers whether the current gesture is a solo press (`solo_candidate`), a chord (`chord`), or an all-three hold (`all_down`). A click is reported when the button is **released**, and only for a solo press. That is how three fingers landing a few milliseconds apart for the shutdown gesture do not also start, stop and toggle things on the way:
+
+@@FIG:click@@
+
+The best thing about this file: **it contains no hardware access at all**. `buttons_update` takes a time and three readings as plain arguments. So you can run it on a PC with a fake clock. This program does exactly that, linking the project's real `buttons.c`:
+
+{{src:L4a_debounce_trace}}
+
+Output:
+
+{{out:L4a_debounce_trace}}
+
+**Notice:** the two chatter bursts (at 60 ms and at 220 ms) never change `down`. The press is believed at **100 ms** (30 ms after the last flip), the release at **260 ms**, and the click is reported on the release. That 30 ms delay is the price of debouncing; it is invisible to a human.
+
+The LED half of the file is also pure logic: `led_pattern(state, now)` returns which LEDs should be lit at time `now`. The table below is its real output, one character per 50 ms:
+
+{{src:L4b_led_table}}
+
+{{out:L4b_led_table}}
+
+> **C lesson: `enum` and `switch`.** `RecState` (`{{loc:buttons.h:REC_IDLE = 0}}` and the four after it) gives names to the five recording states, so the code says `case REC_SAVING:` instead of `case 4:`. `led_pattern` uses a `switch` over it. Always include a `break` at the end of each `case`, or execution falls into the next one.
+
+### 2.5 Hardware abstraction with function pointers
+
+**In the project:** `PanelIo` in `panel.h`, the two back ends `gpio_io_open` (`gpio.c`) and `sim_io_open` (`panel.c`).
+
+The panel thread must work with real pins on the Pi and with a fake on your PC. C has no classes, so the standard trick is a **struct of function pointers plus a context pointer**. This is the project's version:
+
+{{lines:panel.h:^typedef struct \{:6}}
+
+A *function pointer* is a variable that holds the address of a function. `io.read(io.ctx, pressed)` calls whichever function was stored there. The `ctx` (context) pointer is that back end's private data: for the GPIO back end it is the open file descriptors; for the fake it is the script. The caller never looks inside it, which is why it is a `void *`.
+
+{{src:L5_vtable}}
+
+Output:
+
+{{out:L5_vtable}}
+
+**Notice:** `light_pressed_buttons` is written once and never mentions pins or scripts. Adding a third back end (say, an I2C button board) means writing three functions and filling in the struct; no existing logic changes. This pattern, a "vtable" or "HAL" (hardware abstraction layer), is how most embedded firmware stays portable.
+
+**What the real GPIO back end does.** On Linux, a GPIO pin is reached through a file. `gpio_io_open` opens `/dev/gpiochipN` and asks the kernel, with `ioctl` (a "special command to a device file"), to hand over a group of pins. The reading function:
+
+{{func:gpio.c:gpio_read}}
+
+Two things to notice. The buttons are wired between a pin and ground, and the pin is configured with `GPIO_V2_LINE_FLAG_BIAS_PULL_UP`, so an open switch reads 1 and a pressed one reads 0. That is why the code **inverts**: `? 0 : 1`. And the read is a single `ioctl` for all three pins at once, giving one consistent snapshot.
+
+{{lines:gpio.c:int in_fd = request_lines:2}}
+
+> **Embedded note: be honest about what is verified.** The logic above the `PanelIo` line is tested on the PC. The code below it (`gpio.c`: finding the right chip for a Pi 3, 4 or 5, claiming the pins, the `ioctl` calls) has **not been run on a real Pi yet**. That is why the first thing to do on the Pi is `./build/gpio_test`, which lights each LED and reports each button, before trusting anything built on top of it. An abstraction layer makes this safe: if the hardware layer is wrong, only that one file is.
+
+### 2.6 Threads, locks, condition variables, atomics
+
+**In the project:** `live.c` (two listener threads), `rxqueue.c` (mutex + condition variable), `panel.c` (atomics).
+
+A **thread** is a second flow of control inside the same program, sharing its memory. The scanner needs them: one thread must sit waiting on each UDP socket, one must poll the buttons, and the main thread must be free to do slow work (scan matching, writing files). The danger is that two threads touching the same variable can interleave in a way no single-threaded reasoning predicts:
+
+@@FIG:race@@
+
+`counter++` is three machine steps. If thread B reads between A's read and A's write, an increment vanishes. This is a **data race**; in C it is undefined behaviour, and it fails rarely and unpredictably, the worst kind of bug. Three ways to fix it, all in this program:
+
+- **Mutex** (`PlatMutex`): only one thread at a time may be between `lock` and `unlock`. Used in `rxq_push` and `rxq_pop`. Simple and general; the cost is that a thread can *wait*.
+- **Atomic** (`atomic_int`, `atomic_fetch_add`, `atomic_exchange`): a single indivisible operation on one variable. Used between the main thread and the panel thread, and for the `stop` flag. No waiting, but it only protects one variable at a time.
+- **Condition variable** (`PlatCond`): lets a thread *sleep* until something changes, instead of spinning. The consumer in `rxq_pop` sleeps until `rxq_push` signals that data is there.
+
+{{func:rxqueue.c:rxq_pop}}
+
+The wait pattern has one subtle rule, written in the comment in `platform.h`: a wait **may wake up for no reason** ("spuriously") or because the time ran out, so after it returns you must check your condition again. That is why `rxq_pop` has the `if (q->count == 0)` test **twice**: once before waiting, once after.
+
+{{src:L6_threads}}
+
+Output (your number for the plain int will differ every run; some runs it will happen to be exact):
+
+{{out:L6_threads}}
+
+**Notice:** the plain `int` lost updates; the mutex and the atomic did not. Also notice what is *not* shared: the main thread owns the map and the SLAM state; nothing else touches it, so it needs no lock at all. **The best locking strategy is to share as little as possible.**
+
+> **Why the panel uses atomics, not a mutex.** `panel.h` says: the main thread "publishes the recording state and collects clicks" through atomic variables "(no locks)". The panel thread has to notice a button within about 10 ms *even while the main thread is stuck in a slow scan registration or a file write*. If they shared a mutex, a slow main thread holding it could freeze the buttons. With atomics, neither can block the other. (The state is two separate atomics, `rec` and `slam_on`, so a reader could briefly see one new and one old; that is harmless for LEDs, and would not be harmless for data that must stay consistent.)
+
+> **Why the listener stamps the time itself.** At `{{loc:live.c:rxq_push\(a->queue}}` the listener thread records `plat_now_s()` the instant a datagram arrives, and the timestamp travels with it through the queue. The clock synchroniser (Part 2.7) assumes that delay only ever makes a packet look *later* by a small, variable amount. If the main thread stamped packets as it popped them, a slow scan would add its whole duration to a burst of packets and ruin that assumption.
+
+### 2.7 Time: monotonic clocks and wrap-around
+
+**In the project:** `{{loc:platform.c:^double plat_now_s}}`, `{{loc:timesync.c:^double clocksync_to_local}}`.
+
+The Pi, the LiDAR and the IMU each have their own clock, with different starting points. The LiDAR counts microseconds since the top of the hour, so **it wraps from 3,599,999,999 back to 0 once an hour**. The IMU counts since its program started and never wraps in practice. To fuse their data you need all three on one timeline.
+
+Two ideas make that work. First, the Pi's own clock must be **monotonic**: it only ever moves forward, immune to someone (or NTP) changing the wall clock mid-scan. That is `CLOCK_MONOTONIC` on Linux (`platform.h`: "immune to the user changing the wall clock"). Second, the sync unwraps the counter by counting wraps:
+
+{{lines:timesync.c:if \(d < -half\):11}}
+
+If the timestamp jumps **backwards by more than half the range**, the counter wrapped: add one to `epoch`. If it is a *late* packet from just before a wrap (it looks like a huge forward jump), use the previous epoch. Then `remote += epoch * wrap_us` makes the counter keep counting. Then it estimates the offset between the two clocks, trusting the **least-delayed** packet:
+
+{{lines:timesync.c:if \(!cs->has_offset:6}}
+
+{{src:L7_clock_wrap}}
+
+Output (the real `clocksync_to_local`):
+
+{{out:L7_clock_wrap}}
+
+**Notice:** the "naive" column jumps by 3600 s at the wrap and stays wrong afterwards (it would corrupt every scan that straddles the top of the hour); the real function stays continuous, and even handles the late packet that arrives *after* the wrap but belongs to *before* it. There is a test for exactly this (`{{loc:../tests/test_main.c:static void test_hour_wrap_is_continuous}}`).
+
+### 2.8 Defensive C: never trust the outside world
+
+**In the project:** every decoder, `gpio_io_open`, `pipeline_status_line`.
+
+Anything that arrives from outside your program (a network packet, a file, a pin, a command-line argument) can be wrong. The habits:
+
+- **Validate before use.** `decode_lidar_packet` begins with `{{loc:packets.c:len != LIDAR_PACKET_LEN}}`: a packet of the wrong length is rejected before a single byte is read, so a truncated datagram cannot make it read past the end of the buffer. It returns **0 for failure and 1 for success**, and the caller counts failures in `stats.bad_pkts`.
+- **Return codes, not exceptions.** C has no exceptions. Functions return a status; the caller must check it. Where a reason matters, a function fills in a message buffer: `gpio_io_open(pins, err, err_size)` produces text such as "cannot open /dev/gpiochip0 ... (is your user in the 'gpio' group?)", which tells a person on a headless Pi what to do.
+- **Bounded string functions.** `snprintf(buf, size, ...)` never writes past `size`, and returns how many characters *would* have been written, so the code can detect truncation:
+
+{{lines:pipeline.c:int n = snprintf\(buf, size:2}}
+
+- **Keep running through trouble.** A full queue drops and counts. A scan with no IMU data is skipped and counted (`dropped_no_imu`). SLAM that loses track shows `LOST` on the LEDs. The disk-full check stops the recording *cleanly* with the map saved. The question to ask of every line that talks to the outside world is: *what happens when this is wrong?*
+
+The next program builds a fake packet by hand and feeds it to the real decoder: a good way to see exactly which bytes mean what, and how rejection works.
+
+{{src:L8_decode_packet}}
+
+Output:
+
+{{out:L8_decode_packet}}
+
+**Notice:** the point from block 0, channel 0 is straight ahead (azimuth 0) and pointing down 15 degrees (the first laser's elevation), 2.0 m away: x = 0, y = 2 cos(15) = 1.9319, z = 2 sin(-15) = -0.5176. Point 1 is from the *second* firing sequence in the block, so its azimuth is interpolated halfway to the next block (20 degrees), and it was fired 57.6 microseconds after the packet's timestamp (one sequence period plus one laser period). Every claim in `packets.h` comments can be checked this way.
+
+@@PAGEBREAK@@
+
+## Part 3: Homework
+
+**How it works.** Problems marked **paper** need only a pen and the numbers in this document and the source. Problems marked **code** have a starter file in `docs/lesson/homework/` that compiles but fails its built-in tests; fill in the `TODO` parts until it prints `ALL n TESTS PASSED`. Problems marked **read** ask you to answer questions about the real code. Do them roughly in order. The answer key is in Part 4; look only after you have tried.
+
+Compile a starter from `docs/lesson/homework/`:
+
+```
+gcc -std=c11 -Wall -Wextra hw2_bits.c -o hw2 -lm && ./hw2
+```
+
+Homework 7 links the project's `buttons.c`:
+
+```
+gcc -std=c11 -Wall -Wextra hw7_test_chord.c ../../src/buttons.c -I../../src -o hw7 -lm && ./hw7
+```
+
+| # | Kind | Topic | Part | Difficulty |
+|---|---|---|---|---|
+| 1 | paper | decode a hex dump by hand | 2.1 | easy |
+| 2 | code | bit masks: pins, counting, the LED chase | 2.2 | easy |
+| 3 | code | ring buffer that overwrites the oldest | 2.3 | medium |
+| 4 | code | write a debouncer | 2.4 | medium |
+| 5 | paper | budgets: packets, queue, disk, RAM | 2.3 | medium |
+| 6 | code | predict, then measure, struct sizes | 2.1, 2.3 | medium |
+| 7 | code | write tests for the real `buttons.c` | 2.4 | medium |
+| 8 | paper | pins, pull-ups and LED resistors | 2.5 | medium |
+| 9 | read | concurrency questions about the real code | 2.6 | harder |
+| 10 | code | signed 24-bit two ways (challenge) | 2.1 | harder |
+| 11 | Pi | what socket buffer did you really get? | 2.3 | investigation |
+
+### Homework 1 (paper): decode a block by hand
+
+A LiDAR block begins with these 16 bytes (hexadecimal). Assume the distance unit is 0.002 m, as `DEFAULT_DIST_UNIT_M` says.
+
+```
+FF EE | 10 27 | 00 80 FF | E8 03 00 | D0 07 80 | 00 00 FF
+flag    azim.    motor      ch 0        ch 1       ch 2
+```
+
+Each channel is 3 bytes: distance (2 bytes, little-endian) then reflectivity (1 byte).
+
+1. Is this a valid block?
+2. What is the azimuth, in degrees? (Azimuth is a little-endian `u16` in units of 0.01 degree.)
+3. What is the motor angle in radians? (24-bit signed, Q14.) Show the sign-extension step.
+4. What is the distance of channels 0, 1 and 2, and which of them produce a point?
+5. Channel 17 of a block is in which firing sequence, and which laser (0 to 15) fired it?
+
+### Homework 2 (code): bit masks
+
+Open `hw2_bits.c`. Write three small functions using only the operators from Part 2.2: `pins_to_pressed_mask` (invert the pull-up levels, keep only bits 0 to 2), `count_pressed` (count the set bits among bits 0 to 2), and `shutdown_chase_led` (the 3-LED chase from `led_pattern`). Fifteen tests are built in.
+
+### Homework 3 (code): a ring buffer that keeps the newest
+
+The project's queue drops the *new* item when full. For a live status display you would rather discard the *oldest*. In `hw3_ring.c`, write `ring_push_overwrite`, which always stores the new item, throwing away the oldest if the ring is full, and counts what it threw away. It must keep working after the indices have wrapped around.
+
+### Homework 4 (code): write a debouncer
+
+In `hw4_debounce.c`, write `deb_update` for a **single** button: the debounced state changes to the raw value only after the raw value has been steady for `stable_ms` milliseconds. Times are integer milliseconds. Compare your logic with the `raw` / `raw_since` / `down` code in Part 2.4.
+
+### Homework 5 (paper): budgets
+
+Use the constants in `packets.h` (a firing sequence is 55.296 microseconds, a block is two sequences, a packet is 12 blocks, up to 384 points) and the facts in this document.
+
+1. How many LiDAR packets arrive per second?
+2. At most how many points per second is that (every channel returning)?
+3. How many bytes per second of packet payload (1242 bytes each)?
+4. The queue has 8192 slots. If the main thread freezes (say the SD card stalls for 12 s while writing), how many seconds of data are lost, and about how many packets? (Pretend only the LiDAR uses the queue; then say in a sentence why the real answer is worse.)
+5. `raw.rec` grows by about 1 MB per second (see `README.md`). The recording refuses to start below 300 MB free. A card has 27,000 MB free. How long can you record, ignoring the map file?
+6. A stored map point costs 80 to 160 bytes (see `README.md`). With 1 GiB of RAM to spare, how many points fit at each end of that range?
+
+### Homework 6 (code): predict, then measure
+
+Before running anything, work out on paper `sizeof` and the offset of each member for the four structs in `hw6_sizes.c`, using the rules in its header. Then run it and check. Finally, answer: if `RxItem` held 1242 payload bytes instead of 2048, how many bytes would the 8192-slot queue save, and what would you give up?
+
+### Homework 7 (code): tests for the real `buttons.c`
+
+`hw7_test_chord.c` links the project's actual `buttons.c`. One test is written; write four more: a chord produces no clicks (and a solo click works afterwards), a button already held at power-on is not a click, a 2.5 s hold of all three does not shut down but 3.5 s does, and a 10 ms blip is ignored. This is how real firmware is tested without the hardware.
+
+### Homework 8 (paper): pins, pull-ups and LEDs
+
+1. Only button 1 is pressed. What 3-bit value does the GPIO chip return in `v.bits` (bit 0 = button 1), and what does `gpio_read` store in `pressed[]`?
+2. Why does `gpio_io_open` request `GPIO_V2_LINE_FLAG_BIAS_PULL_UP` for the buttons? What would an unpressed button read without it?
+3. An LED on a 3.3 V pin needs a series resistor. With R = (supply voltage minus the LED's forward voltage) divided by the current, find R for 5 mA for a **red** LED (forward voltage about 2.0 V) and a **blue** LED (about 3.1 V). Which one is awkward, and why?
+4. What goes wrong with no resistor at all?
+
+### Homework 9 (read): concurrency questions
+
+Answer in a sentence or two each, with reference to the real code.
+
+1. Why does `rxq_pop` test `q->count == 0` twice?
+2. Suppose someone deletes the lock and unlock from `rxq_push`. Describe a specific interleaving of the two listener threads that loses a datagram.
+3. The panel thread and the main thread communicate through atomics, not a mutex. Give a reason that is specific to this program.
+4. What would break if `listener_main` stamped the arrival time *after* popping from the queue instead of before pushing?
+
+### Homework 10 (code, challenge): signed 24-bit, two ways
+
+In `hw10_s24.c`, write `rd_s24` (the sign-extension approach) and then, as a bonus, `rd_s24_shift` using only shifts. Twelve tests cover the edge cases, including the most negative value.
+
+### Homework 11 (on the Pi): the socket buffer you asked for
+
+1. On the Pi run `cat /proc/sys/net/core/rmem_max`. What is the number?
+2. The project asks for a 4 MiB receive buffer on the LiDAR socket. Write a ten-line C program (or add a `getsockopt` call after `plat_udp_listen`) that asks for 4 MiB and prints what `getsockopt(SO_RCVBUF)` returns.
+3. How many LiDAR packets (1242 bytes each) fit in what you actually got? How many milliseconds of LiDAR is that? Is it enough to survive the listener thread being descheduled for 50 ms?
+
+@@PAGEBREAK@@
+
+## Part 4: Answer key
+
+### Homework 1
+
+1. **Valid:** the first two bytes are `FF EE`, the block flag.
+2. Azimuth bytes `10 27` little-endian are `0x2710` = {{v:hw1_az_raw}}, times 0.01 = **{{v:hw1_az}} degrees**.
+3. Motor bytes `00 80 FF`: build `0x00 | (0x80 << 8) | (0xFF << 16)` = `{{v:hw1_raw_hex}}`. Bit 23 is set, so it is negative: subtract `0x1000000`, giving **{{v:hw1_raw}}**. Divide by 16384: **{{v:hw1_motor}} rad**.
+4. Channel 0: `E8 03` = 1000, times 0.002 = **{{v:hw1_d0}} m**. Channel 1: `D0 07` = 2000, times 0.002 = **{{v:hw1_d1}} m** (reflectivity `0x80` = 128). Channel 2: `00 00` = 0, **no return**, so no point (its reflectivity byte `FF` is ignored, as `if (!(dist > 0)) continue;` shows). Two points result.
+5. Channel 17: `seq = 17 / 16 = 1` (the **second** firing sequence) and `laser = 17 % 16 = 1` (the laser at +1 degree).
+
+### Homework 2
+
+Run `solutions/hw2_bits.c` to see 15 passes. The three bodies:
+
+{{func:solutions/hw2_bits.c:pins_to_pressed_mask}}
+
+{{func:solutions/hw2_bits.c:count_pressed}}
+
+{{func:solutions/hw2_bits.c:shutdown_chase_led}}
+
+The first works because the pins are pulled up: pressed is 0, so invert with `~` and keep three bits with `& 0x7u`. The `& 0x7u` is what makes the "high bits must be ignored" test pass.
+
+### Homework 3
+
+{{func:solutions/hw3_ring.c:ring_push_overwrite}}
+
+When full, advance `head` (discarding the oldest), reduce `count`, then fall through to the ordinary push. Forgetting to reduce `count` before the push makes the write land in the wrong slot.
+
+### Homework 4
+
+{{func:solutions/hw4_debounce.c:deb_update}}
+
+The first `if` restarts the stopwatch whenever the raw reading flips; the second believes the reading once the stopwatch has run long enough. This is the same logic as lines 102 to 105 of `buttons.c`, for one button and integer time. With `stable_ms = 0` it degenerates to "output follows input", as the third test checks. Using **integer** milliseconds avoids a trap in the real code, where `now - raw_since >= debounce_s` compares floating-point seconds: a 30 ms difference can, in principle, come out a hair under 0.03, which would make the debounce one 10 ms reading longer than intended. That would be harmless for buttons, but it is a good reason to prefer integer ticks for timing in embedded code.
+
+### Homework 5
+
+All numbers are computed from the constants, not typed:
+
+1. One packet is 12 blocks x 2 sequences x 55.296 microseconds = {{v:pkt_us}} microseconds, so **{{v:pps}} packets/s**.
+2. 384 points per packet: **{{v:pts_max}} points/s** at most.
+3. **{{v:bps}} bytes/s** (about {{v:kbps}} kB/s).
+4. The queue holds 8192 / {{v:pps}} = {{v:q_s}} s, so a 12 s stall loses about **{{v:stall_lost_s}} s, around {{v:stall_lost_pkts}} packets**. The real answer is worse because the IMU packets share the same queue, so the slots fill faster and the buffer lasts less than {{v:q_s}} s.
+5. (27,000 minus 300) MB at 1 MB/s = **{{v:disk_secs}} s, about {{v:disk_hours}} hours**.
+6. 1 GiB is 1,073,741,824 bytes: **{{v:ram160}} million points** at 160 bytes, **{{v:ram80}} million** at 80 bytes.
+
+### Homework 6
+
+{{out:hw6_sizes}}
+
+Reasoning: **A** is `char`(0), pad to 4, `int`(4..8), `char`(8), pad to a multiple of 4: 12. **B** packs the two chars after the int: 8 (reordering members saved 4 bytes). **C**: `char`(0), pad to 8, `double`(8..16), `int`(16..20), end padding to a multiple of 8: 24. **D**: `a`(0), `b` at 2, `c` at 4, `d` at 8: 12. **RxItem**: `int`(0), pad to 8, `double`(8), `size_t`(16), data from 24: 2072.
+
+The small item is 1272 bytes here (a 64-bit build, where `size_t` is 8 bytes). On a **32-bit** build, where `size_t` is 4 bytes, the same struct is **1264**: the 32-bit gcc on the PC that built this document printed 1264. The lesson: the size of a struct depends on the machine, which is another reason never to cast a byte buffer to a struct.
+
+Savings: 8192 x (2072 - 1272) = {{v:q_small_bytes}} bytes for the small queue instead of {{v:q_bytes}}, about **{{v:q_saved_mib}} MiB saved**. What you give up: the slot can no longer hold any datagram longer than 1242 bytes, and `rxq_push` already rejects those (`if (len > REC_MAX_PAYLOAD) return 0;`), so a larger packet type added later would be silently dropped.
+
+### Homework 7
+
+{{lines:solutions/hw7_test_chord.c:Test 2:7}}
+
+Run `solutions/hw7_test_chord.c` for nine passing checks. The point of test 4 is the margins: 2.5 s and 3.5 s, not 2.99 s and 3.01 s, because the fake clock steps in floating-point 10 ms increments and you want a test that does not depend on the last rounding error.
+
+### Homework 8
+
+1. Button 1 pulls its pin to ground (reads 0); the other two are pulled up (read 1). So `v.bits` = `0b110` = 6, and `gpio_read` stores `pressed[] = {1, 0, 0}`.
+2. Without a pull, an unconnected input *floats*: it picks up noise and reads 0 or 1 at random. The pull-up gives the open switch a defined level (1); pressing connects the pin to ground (0). The Pi has pull-ups built into the chip, so no external resistor is needed.
+3. Red: (3.3 - 2.0) / 0.005 = 260 ohm, so a standard **270 ohm**. Blue: (3.3 - 3.1) / 0.005 = **40 ohm**. Blue is awkward because the headroom is only 0.2 V: a part whose forward voltage is 3.2 V or 2.9 V changes the answer from 20 ohm to 80 ohm. Forward voltages are typical values that vary between parts and with current, so read the datasheet for the LED you actually have and measure the current once.
+4. With no resistor the LED's current is limited only by its own small internal resistance and the pin's driver. It can draw more than the pin is rated for, which risks the LED, the pin, and the Pi. Check the current-per-pin guidance in the documentation for your Pi model. **Note for this project:** my reading of the breakout board's netlist shows each LED wired from its GPIO straight to ground with no series resistor on the board; whether the buttons' own LEDs contain one is still unconfirmed, and the datasheet or a multimeter will answer it.
+
+### Homework 9
+
+1. `plat_cond_wait_ms` can return because the time ran out or because of a spurious wake-up, not only because data arrived. The second test (`rxqueue.c`, the line after the wait) handles both: if there is still nothing, return 0. The comment in `platform.h` says to "always re-check your condition".
+2. Both producers read `count` as 3 and both compute the same slot `(head + 3) % cap`; the second `memcpy` overwrites the first datagram, and `count++` runs twice from the same starting value, ending at 4 instead of 5. One datagram is lost, and the data in that slot could also be half one datagram and half the other.
+3. The panel thread must react within about 10 ms *even while the main thread is busy*. With a mutex, a main thread that held it during a slow operation could block the panel thread and freeze the buttons and LEDs. Atomics let either side proceed without waiting. (`panel.h` states this reason in its header comment.)
+4. The timestamp would include the time the datagram spent *queued*, plus the main thread's processing delay. During a slow scan registration a burst of packets would all be stamped nearly the same instant. The clock synchroniser relies on the stamp being close to the true arrival time, with delay only ever adding a small, variable amount, so its offset estimate would be wrong.
+
+### Homework 10
+
+{{func:solutions/hw10_s24.c:rd_s24}}
+
+{{func:solutions/hw10_s24.c:rd_s24_shift}}
+
+The shift version puts the 24 bits at the top of a 32-bit word, then shifts right by 8. Shifting a **negative signed** value right is *implementation-defined* in C (it is not undefined, but the standard does not say which way it goes); gcc, clang and MSVC all do an *arithmetic* shift that copies the sign bit down, which is what we want here. The `if` version in `packets.c` has no such dependence, which is why it is a reasonable choice for code that must be portable.
+
+### Homework 11
+
+1. The number depends on your Pi and kernel; stock Linux kernels commonly default to 212,992 bytes (about 208 KB), but **read yours**, since I have not checked your Pi.
+2. `setsockopt(SO_RCVBUF, 4 MiB)` is *capped* at `rmem_max` without any error, and Linux reports back **twice** the granted value (it adds bookkeeping overhead). So `getsockopt` will likely return a number far below 4,194,304 unless `rmem_max` was raised.
+3. Divide the granted bytes by 1242 for packets, and by {{v:pps}} packets/s for seconds. At roughly 200 KB that is a few hundred packets, a few hundred milliseconds: probably enough for a 50 ms hiccup, but far from the 4 MiB the code seems to assume. If you want the bigger buffer, `sudo sysctl -w net.core.rmem_max=4194304` raises the cap (add it to `/etc/sysctl.conf` to keep it after reboot). This is the kind of silent platform behaviour that embedded code must check instead of assuming.
+
+## What to read next
+
+- The line-by-line walkthroughs `03` to `07` explain each source file in order, with a green "C lesson" box wherever a new C idea first appears.
+- `08_c_cheatsheet.pdf` is the one-page reference. `10_code_map.pdf` shows the call graph.
+- `11_standalone_device.pdf` covers the button mode end to end, including the wiring table.
+- The programs here and the answers are in `docs/lesson/` (`examples/`, `homework/`, `solutions/`). To regenerate every output and this PDF: `python docs/lesson/run_examples.py`, then `python docs/lesson/build_lesson.py`.

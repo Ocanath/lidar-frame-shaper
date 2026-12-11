@@ -1,0 +1,20 @@
+# Stand-alone LiDAR scanner: buttons, recording, SLAM, LAZ output. Installed by services/install.sh,
+# which fills in __USER__, __DIR__ and __DATA__. Runs as your normal user (GPIO access comes from the
+# 'gpio' group; power-off uses passwordless sudo, which is the Raspberry Pi OS default).
+[Unit]
+Description=Mobile LiDAR scanner (front panel + recording)
+After=local-fs.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__DIR__
+ExecStart=__DIR__/build/mobile_scan --device --data-dir __DATA__
+Restart=on-failure
+RestartSec=5
+# On SIGTERM the program stops any recording and writes the file first; give it time to finish.
+KillSignal=SIGTERM
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target

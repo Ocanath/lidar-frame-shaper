@@ -1,0 +1,6 @@
+fake back end, 3 steps:
+  [fake]  LEDs = 0
+  [fake]  LEDs = 1
+  [fake]  LEDs = 0
+pin back end, pins = 101:
+  [pins]  drive GPIO outputs 0b010

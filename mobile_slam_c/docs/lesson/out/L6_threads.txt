@@ -1,0 +1,4 @@
+expected:       2000000
+plain int:      1999495   <-- updates were LOST
+mutex:          2000000
+atomic:         2000000

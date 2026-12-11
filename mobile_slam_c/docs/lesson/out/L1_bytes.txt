@@ -1,0 +1,5 @@
+flag bytes:      FF EE   (a valid block starts FF EE)
+azimuth:         0x1234 = 4660   -> 46.60 degrees
+  (read big-endian by mistake: 0x3412 = 13330 -> 133.30 degrees)
+motor, as built: 0xFFC000 = 16760832   -> 1023.0 rad   (WRONG: the sign was lost)
+motor, fixed:    -16384   -> -1.0000 rad   (Q14: divide by 2^14 = 16384)

@@ -1,0 +1,11 @@
+nothing yet                        000  (= 0)
+after button 1 click:  |= (1u<<0)  001  (= 1)
+after button 3 click:  |= (1u<<2)  101  (= 5)
+button 2 in there?   events & BTN_EVENT_2 -> no
+button 3 in there?   events & BTN_EVENT_3 -> yes
+taken (handed to the main thread)  101  (= 5)
+what is left                       000  (= 0)
+pin levels read from the chip      101  (= 5)
+so pressed[] = {0, 1, 0}
+LEDs lit                           110  (= 6)
+after  &= ~0x2u (LED 2 off)        100  (= 4)

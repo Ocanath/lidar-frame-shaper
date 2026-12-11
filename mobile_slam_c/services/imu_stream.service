@@ -1,0 +1,14 @@
+# Streams the BMI088 IMU to mobile_scan over localhost UDP. Installed by services/install.sh --imu PATH
+# (PATH = your rpi_driver build/bmi088_test). Runs as root because the manual run is `sudo ./bmi088_test`.
+[Unit]
+Description=BMI088 IMU stream to mobile_scan
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=__IMU__ 127.0.0.1 5005
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

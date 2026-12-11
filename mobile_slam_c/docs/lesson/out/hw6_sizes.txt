@@ -1,0 +1,6 @@
+sizeof(struct A) = 12
+sizeof(struct B) = 8
+sizeof(struct C) = 24
+sizeof(struct D) = 12   offsets: a=0 b=2 c=4 d=8
+sizeof(RxItem)      = 2072
+sizeof(RxItemSmall) = 1272

@@ -1,0 +1,5 @@
+decode returned 1: 2 points, footer timestamp 9029 us
+point 0: x=+0.0000 y=+1.9319 z=-0.5176 m   fired 0.0 us after the packet stamp
+point 1: x=+0.3420 y=+0.9395 z=+0.0175 m   fired 57.6 us after the packet stamp
+sizeof(LidarPacket) = 15368 bytes (that is why it is declared static here, not on the stack)
+a packet one byte short: decode returned 0

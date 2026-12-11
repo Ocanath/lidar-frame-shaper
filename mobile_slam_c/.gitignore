@@ -1,0 +1,20 @@
+# compiler output
+build/
+*.exe
+*.pdb
+*.obj
+*.o
+*.ilk
+*.lib
+*.exp
+
+# python
+__pycache__/
+*.pyc
+
+# scan output
+scan_output/
+*.laz.tmp
+
+# generated simulation data (docs/flowchart/make_data.sh recreates it)
+docs/flowchart/data/
