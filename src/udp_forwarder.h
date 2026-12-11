@@ -128,6 +128,18 @@ public:
         return true;
     }
 
+    // Returns 1 = start recording, 2 = stop recording, 0 = no change
+    int pollRecordingCmd()
+    {
+        int cmd = recordingCmd_.exchange(0);
+        return cmd;
+    }
+
+    void setRecordingState(bool recording)
+    {
+        isRecording_ = recording;
+    }
+
 private:
     struct Destination {
         char     ip[64] = "127.0.0.1";
@@ -143,6 +155,9 @@ private:
     MotorWebConfig    motorCfg_;
     std::mutex        motorMtx_;
     std::atomic<bool> motorDirty_{false};
+
+    std::atomic<int>  recordingCmd_{0};   // 0=none, 1=start, 2=stop
+    std::atomic<bool> isRecording_{false};
 
     void saveSettings()
     {
@@ -180,7 +195,14 @@ private:
                 char formType[16] = {};
                 parseField(body, "form=", formType, sizeof(formType));
 
-                if (strcmp(formType, "motor") == 0)
+                if (strcmp(formType, "record") == 0)
+                {
+                    char action[16] = {};
+                    parseField(body, "action=", action, sizeof(action));
+                    if (strcmp(action, "start") == 0)      recordingCmd_ = 1;
+                    else if (strcmp(action, "stop") == 0)  recordingCmd_ = 2;
+                }
+                else if (strcmp(formType, "motor") == 0)
                 {
                     char buf[32];
                     MotorWebConfig cfg;
@@ -241,10 +263,23 @@ private:
                 mc = motorCfg_;
             }
 
-            char htmlbody[4096];
+            bool recState = isRecording_.load();
+            char htmlbody[6144];
             snprintf(htmlbody, sizeof(htmlbody),
                 "<html><head><title>Lidar Forwarder</title></head><body>"
-                "<h3>UDP Forwarder</h3>"
+                "<h3>Recording</h3>"
+                "<p>Status: <b>%s</b></p>"
+                "<form method=post style='display:inline'>"
+                "<input name=form value=record type=hidden>"
+                "<input name=action value=start type=hidden>"
+                "<input type=submit value='Start Recording'%s>"
+                "</form>&nbsp;"
+                "<form method=post style='display:inline'>"
+                "<input name=form value=record type=hidden>"
+                "<input name=action value=stop type=hidden>"
+                "<input type=submit value='Stop Recording'%s>"
+                "</form>"
+                "<hr><h3>UDP Forwarder</h3>"
                 "<form method=post>"
                 "<input name=form value=fwd type=hidden>"
                 "IP:&nbsp;<input name=ip value='%s'><br>"
@@ -275,6 +310,9 @@ private:
                 "<input type=submit value='Update Motor'>"
                 "</form>"
                 "</body></html>",
+                recState ? "RECORDING" : "Stopped",
+                recState ? " disabled" : "",
+                recState ? "" : " disabled",
                 curIp, curPort, curIp, curPort,
                 mc.mode == 0 ? " selected" : "",
                 mc.mode == 1 ? " selected" : "",
@@ -287,7 +325,7 @@ private:
                 mc.mctl_vq.kd.i32, mc.mctl_vq.kd.radix,
                 mc.mctl_vq.out_sat);
 
-            char resp[4800];
+            char resp[6400];
             int  respLen = snprintf(resp, sizeof(resp),
                 "HTTP/1.1 200 OK\r\n"
                 "Content-Type: text/html\r\n"

@@ -1,10 +1,21 @@
+#ifdef _WIN32
+#  define NOMINMAX
+#  define _USE_MATH_DEFINES
+#endif
 #include "lidar.h"
 #include "tick.h"
 #include "trig_fixed.h"
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <unistd.h>
+#ifdef _WIN32
+#  include <winsock2.h>
+   typedef int ssize_t;
+#  define LFS_CLOSE(s) closesocket(s)
+#else
+#  include <sys/socket.h>
+#  include <netinet/in.h>
+#  include <arpa/inet.h>
+#  include <unistd.h>
+#  define LFS_CLOSE(s) ::close(s)
+#endif
 #include <cstring>
 #include <cstdio>
 #include <cmath>
@@ -37,8 +48,13 @@ bool LidarSystem::connect(uint16_t p)
     }
 
     // 200 ms receive timeout so recvLoop can check running_
+#ifdef _WIN32
+    DWORD tv_ms = 200;
+    setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms));
+#else
     struct timeval tv { 0, 200000 };
     setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
 
     sockaddr_in addr{};
     addr.sin_family      = AF_INET;
@@ -47,7 +63,7 @@ bool LidarSystem::connect(uint16_t p)
 
     if (::bind(socket_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
         perror("LidarSystem: bind");
-        ::close(socket_);
+        LFS_CLOSE(socket_);
         socket_ = -1;
         return false;
     }
@@ -63,7 +79,7 @@ void LidarSystem::disconnect()
     if (recvThread_.joinable())
         recvThread_.join();
     if (socket_ >= 0) {
-        ::close(socket_);
+        LFS_CLOSE(socket_);
         socket_ = -1;
     }
 }
@@ -130,7 +146,7 @@ void LidarSystem::recvLoop()
     uint8_t buf[1206];
     while (running_)
     {
-        ssize_t received = ::recvfrom(socket_, buf, sizeof(buf), 0, nullptr, nullptr);
+        ssize_t received = ::recvfrom(socket_, reinterpret_cast<char*>(buf), sizeof(buf), 0, nullptr, nullptr);
         if (received == 1206)
             decodePacket(buf, static_cast<size_t>(received));
         // On timeout (EAGAIN/EWOULDBLOCK), received < 0 — just loop and re-check running_

@@ -1,3 +1,4 @@
+#define _USE_MATH_DEFINES
 #include <cstdio>
 #define DR_WAV_IMPLEMENTATION
 #define TINYCSOCKET_IMPLEMENTATION
@@ -39,6 +40,12 @@
 #include "angle_buffer.h"
 #include "udp_forwarder.h"
 #include "Smoothing.h"
+#include "pcd_writer.h"
+#include "las_writer.h"
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
 
 
 #define GOLDEN_ANGLE_RADIANS	2.39996322973f
@@ -122,6 +129,7 @@ int main(int argc, char* argv[])
 	// ── LiDAR setup ───────────────────────────────────────────────────────────
 	LidarSystem lidar;
 	lidar.angleBuffer   = &angleBuffer;
+	lidar.enableDecoding = true;
 	lidar.onPacketReady = [&forwarder](const uint8_t* data, size_t len) {
 		forwarder.send(data, len);
 	};
@@ -160,6 +168,11 @@ int main(int argc, char* argv[])
 
 	// ── Main loop ─────────────────────────────────────────────────────────────
 	bool running = true;
+	bool recording = false;
+	int  frameCount = 0;
+	int  sessionCount = 0;
+	std::vector<Eigen::Vector3f> sessionPoints;
+	const char* saveDir = "lidar_scans";
 	m.qdset = 0.f;
 	uint32_t start_time = get_tick32();	//even if it underflows, it'll be correct. yay unsigned integer overflow
 	uint32_t prev_tick = 0;
@@ -218,9 +231,54 @@ int main(int argc, char* argv[])
 			m.write_data();
 		}
 
+		int recCmd = forwarder.pollRecordingCmd();
+		if (recCmd == 1 && !recording)
+		{
+			recording = true;
+			frameCount = 0;
+			sessionPoints.clear();
+			sessionPoints.reserve(100000);
+#ifdef _WIN32
+			_mkdir(saveDir);
+#else
+			mkdir(saveDir, 0755);
+#endif
+			printf("Recording started — saving to %s/\n", saveDir);
+			forwarder.setRecordingState(true);
+		}
+		else if (recCmd == 2 && recording)
+		{
+			recording = false;
+			if (!sessionPoints.empty())
+			{
+				char lasPath[256];
+				snprintf(lasPath, sizeof(lasPath), "%s/session_%05d.las", saveDir, sessionCount++);
+				if (saveToLAS(sessionPoints, lasPath))
+					printf("Saved %zu points to %s\n", sessionPoints.size(), lasPath);
+				else
+					printf("Warning: failed to write %s\n", lasPath);
+				sessionPoints.clear();
+			}
+			printf("Recording stopped — %d frames saved\n", frameCount);
+			forwarder.setRecordingState(false);
+		}
+
 		if (lidar.pollNewFrame())
 		{
-			// printf("lidar timestamp: %u us\n", lidar.latestTimestamp());
+			if (recording)
+			{
+				auto frames = lidar.getFrames();
+				if (!frames.empty())
+				{
+					char filepath[256];
+					snprintf(filepath, sizeof(filepath), "%s/frame_%05d.pcd", saveDir, frameCount++);
+					saveToPCD(frames.back(), filepath);
+					const auto& latestFrame = frames.back();
+					sessionPoints.insert(sessionPoints.end(), latestFrame.begin(), latestFrame.end());
+					printf("Saved frame %d\r", frameCount);
+					fflush(stdout);
+				}
+			}
 		}
 
 		MotorWebConfig newCfg;
